@@ -18,6 +18,7 @@ function startMcpClient(env = {}, cwd = __dirname) {
 
   let nextId = 1;
   const pending = new Map();
+  const notifications = [];
   let buf = "";
 
   child.stdout.setEncoding("utf8");
@@ -29,6 +30,10 @@ function startMcpClient(env = {}, cwd = __dirname) {
       buf = buf.slice(nl + 1);
       if (!line) continue;
       const msg = JSON.parse(line);
+      if (msg.id === undefined) {
+        notifications.push(msg);
+        continue;
+      }
       const resolver = pending.get(msg.id);
       if (resolver) {
         pending.delete(msg.id);
@@ -52,7 +57,7 @@ function startMcpClient(env = {}, cwd = __dirname) {
       child.stdin.end();
     });
 
-  return { request, close };
+  return { request, close, notifications };
 }
 
 function makeFakeCli(dir, name, jsBody) {
@@ -86,7 +91,7 @@ test("initialize and tools/list expose all 5 delegation and session tools", asyn
   }
 });
 
-test("claude review enforces read-only plan mode, applies role defaults, and writes Markdown run log", async () => {
+test("claude stream-json emits MCP progress, applies role defaults, scrubs secrets, and sets 0o600 log permissions", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "delegate-mcp-test-"));
   const logDir = path.join(tmpDir, "logs");
   try {
@@ -95,9 +100,19 @@ test("claude review enforces read-only plan mode, applies role defaults, and wri
       "fake-claude",
       `
       const args = process.argv.slice(2);
+      console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "sess-claude-123" }));
       console.log(JSON.stringify({
+        type: "assistant",
+        message: {
+          content: [{ type: "tool_use", name: "Read", input: { file_path: "src/auth.ts" } }]
+        }
+      }));
+      console.log(JSON.stringify({
+        type: "result",
+        subtype: "success",
+        is_error: false,
         session_id: "sess-claude-123",
-        result: "ECHO_ARGS:" + JSON.stringify(args) + "|DEPTH:" + process.env.DELEGATE_MCP_DEPTH
+        result: "ECHO_ARGS:" + JSON.stringify(args) + "|DEPTH:" + process.env.DELEGATE_MCP_DEPTH + "|LEAK:sk-ant-1234567890abcdefghij123456"
       }));
       `,
     );
@@ -111,9 +126,10 @@ test("claude review enforces read-only plan mode, applies role defaults, and wri
       DELEGATE_LOG_DIR: logDir,
     });
     try {
-      const trickyTask = 'Review "$HOME" `backticks` and \'single quotes\'\nline 2';
+      const trickyTask = 'Review "$HOME" `backticks` Bearer supersecrettokenvalue123456\nline 2';
       const res = await client.request("tools/call", {
         name: "delegate_task",
+        _meta: { progressToken: "prog-1" },
         arguments: {
           task: trickyTask,
           role: "review",
@@ -126,37 +142,43 @@ test("claude review enforces read-only plan mode, applies role defaults, and wri
       assert.match(text, /sessionId=sess-claude-123/);
       assert.ok(text.includes(JSON.stringify(trickyTask)));
       assert.ok(text.includes('"--permission-mode","plan"'));
+      assert.ok(text.includes('"--output-format","stream-json"'));
+      assert.ok(text.includes('"--verbose"'));
       assert.ok(text.includes('"--model","opus"'));
       assert.ok(text.includes('"--effort","high"'));
       assert.ok(text.includes("DEPTH:1"));
 
-      // Verify Markdown run log was written.
+      // Verify MCP notifications/progress were emitted.
+      const progressMsgs = client.notifications.filter((n) => n.method === "notifications/progress");
+      assert.ok(progressMsgs.length >= 2);
+      assert.equal(progressMsgs[0].params.progressToken, "prog-1");
+      assert.ok(progressMsgs.some((n) => n.params.message.includes("Read: src/auth.ts")));
+
+      // Verify secret-scrubbed 0o600 Markdown run log.
       const logFiles = fs.readdirSync(logDir).filter((f) => f.endsWith(".md"));
       assert.equal(logFiles.length, 1);
-      const logContent = fs.readFileSync(path.join(logDir, logFiles[0]), "utf8");
+      const logFile = path.join(logDir, logFiles[0]);
+      const logContent = fs.readFileSync(logFile, "utf8");
       assert.ok(logContent.includes("sess-claude-123"));
-      assert.ok(logContent.includes(trickyTask));
+      assert.ok(logContent.includes("Read: src/auth.ts"));
+      assert.ok(!logContent.includes("supersecrettokenvalue123456"));
+      assert.ok(!logContent.includes("sk-ant-1234567890abcdefghij123456"));
+      assert.ok(logContent.includes("[REDACTED]"));
+      if (process.platform !== "win32") {
+        assert.equal(fs.statSync(logFile).mode & 0o777, 0o600);
+        assert.equal(fs.statSync(logDir).mode & 0o777, 0o700);
+      }
 
-      // Verify research role falls back to global DELEGATE_MODEL=sonnet and explicit model overrides it.
+      // Verify research role falls back to global DELEGATE_MODEL=sonnet and explicit overrides win.
       const res2 = await client.request("tools/call", {
         name: "delegate_task",
-        arguments: {
-          task: "Research auth",
-          role: "research",
-          cwd: tmpDir,
-        },
+        arguments: { task: "Research auth", role: "research", cwd: tmpDir },
       });
       assert.ok(res2.result.content[0].text.includes('"--model","sonnet"'));
 
       const res3 = await client.request("tools/call", {
         name: "delegate_task",
-        arguments: {
-          task: "Quick check",
-          role: "review",
-          model: "haiku",
-          effort: "low",
-          cwd: tmpDir,
-        },
+        arguments: { task: "Quick check", role: "review", model: "haiku", effort: "low", cwd: tmpDir },
       });
       assert.ok(res3.result.content[0].text.includes('"--model","haiku"'));
       assert.ok(res3.result.content[0].text.includes('"--effort","low"'));
@@ -168,7 +190,7 @@ test("claude review enforces read-only plan mode, applies role defaults, and wri
   }
 });
 
-test("agy and codex backends pass their native flags and parse JSON/NDJSON output", async () => {
+test("agy stream-json and codex json backends pass native flags and parse output", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "delegate-mcp-backends-"));
   try {
     const fakeAgy = makeFakeCli(
@@ -176,7 +198,9 @@ test("agy and codex backends pass their native flags and parse JSON/NDJSON outpu
       "fake-agy",
       `
       const args = process.argv.slice(2);
-      console.log(JSON.stringify({ conversation_id: "conv-agy-1", response: "AGY_OK:" + args.join(" ") }));
+      console.log(JSON.stringify({ event: "init", conversation_id: "conv-agy-1", init: {} }));
+      console.log(JSON.stringify({ event: "step_update", step_update: { step_type: "agent_response", text_delta: "AGY_OK:" + args.join(" ") } }));
+      console.log(JSON.stringify({ event: "result", result: { conversation_id: "conv-agy-1", status: "SUCCESS", response: "AGY_OK:" + args.join(" ") } }));
       `,
     );
     const fakeCodex = makeFakeCli(
@@ -185,6 +209,7 @@ test("agy and codex backends pass their native flags and parse JSON/NDJSON outpu
       `
       const args = process.argv.slice(2);
       console.log(JSON.stringify({ type: "thread.started", thread_id: "thr-codex-9" }));
+      console.log(JSON.stringify({ type: "item.started", item: { type: "command_execution", command: "npm test" } }));
       console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "CODEX_OK:" + args.join(" ") } }));
       `,
     );
@@ -206,7 +231,7 @@ test("agy and codex backends pass their native flags and parse JSON/NDJSON outpu
       });
       assert.equal(agyRes.result.isError, undefined);
       assert.match(agyRes.result.content[0].text, /sessionId=conv-agy-1/);
-      assert.match(agyRes.result.content[0].text, /--mode plan/);
+      assert.match(agyRes.result.content[0].text, /--mode plan --output-format stream-json/);
       assert.match(agyRes.result.content[0].text, /--resume prev-1/);
 
       const codexRes = await client.request("tools/call", {
@@ -224,6 +249,168 @@ test("agy and codex backends pass their native flags and parse JSON/NDJSON outpu
       assert.match(codexRes.result.content[0].text, /exec --sandbox read-only --json -m gpt-5.4/);
     } finally {
       await client.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("sync mode soft-wait hands back running taskId with live lastActivity without cancelling child", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "delegate-mcp-softwait-"));
+  try {
+    const slowClaude = makeFakeCli(
+      tmpDir,
+      "slow-claude",
+      `
+      console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "sess-soft-1" }));
+      console.log(JSON.stringify({
+        type: "assistant",
+        message: { content: [{ type: "tool_use", name: "Grep", input: { pattern: "token" } }] }
+      }));
+      setTimeout(() => {
+        console.log(JSON.stringify({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          session_id: "sess-soft-1",
+          result: "FINISHED_AFTER_SOFT_WAIT"
+        }));
+      }, 600);
+      `,
+    );
+
+    const client = startMcpClient({
+      DELEGATE_BACKEND: "claude",
+      DELEGATE_BIN_CLAUDE: slowClaude,
+      DELEGATE_SYNC_WAIT_SECONDS: "0.2",
+    });
+    try {
+      const first = await client.request("tools/call", {
+        name: "delegate_task",
+        arguments: { task: "Deep review", mode: "sync", cwd: tmpDir },
+      });
+      assert.equal(first.result.isError, undefined);
+      const running = JSON.parse(first.result.content[0].text);
+      assert.equal(running.status, "running");
+      assert.equal(running.lastActivity, "Grep: token");
+      assert.match(running.next, /task_status/);
+
+      const done = await client.request("tools/call", {
+        name: "task_status",
+        arguments: { taskId: running.taskId, waitSeconds: 5 },
+      });
+      assert.equal(done.result.isError, undefined);
+      assert.match(done.result.content[0].text, /FINISHED_AFTER_SOFT_WAIT/);
+    } finally {
+      await client.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("process-group cleanup kills grandchild processes on task_cancel", async () => {
+  if (process.platform === "win32") return;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "delegate-mcp-pgroup-"));
+  const pidFile = path.join(tmpDir, "grandchild.pid");
+  try {
+    const spawnerCli = makeFakeCli(
+      tmpDir,
+      "spawner-claude",
+      `
+      const { spawn } = require("node:child_process");
+      const fs = require("node:fs");
+      const grand = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
+      fs.writeFileSync(${JSON.stringify(pidFile)}, String(grand.pid));
+      setTimeout(() => {}, 30000);
+      `,
+    );
+
+    const client = startMcpClient({
+      DELEGATE_BACKEND: "claude",
+      DELEGATE_BIN_CLAUDE: spawnerCli,
+    });
+    try {
+      const startRes = await client.request("tools/call", {
+        name: "delegate_task",
+        arguments: { task: "Spawn grandchild", mode: "async", cwd: tmpDir },
+      });
+      const { taskId } = JSON.parse(startRes.result.content[0].text);
+
+      // Wait briefly for grandchild PID file to appear.
+      const deadline = Date.now() + 3000;
+      while (!fs.existsSync(pidFile) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.ok(fs.existsSync(pidFile), "grandchild pid file should exist");
+      const grandPid = Number.parseInt(fs.readFileSync(pidFile, "utf8").trim(), 10);
+      assert.ok(Number.isInteger(grandPid) && grandPid > 0);
+
+      const cancelRes = await client.request("tools/call", {
+        name: "task_cancel",
+        arguments: { taskId },
+      });
+      const cancelled = JSON.parse(cancelRes.result.content[0].text);
+      assert.equal(cancelled.cancelled, true);
+
+      // Confirm grandchild process is no longer alive.
+      await new Promise((r) => setTimeout(r, 100));
+      let alive = true;
+      try {
+        process.kill(grandPid, 0);
+      } catch {
+        alive = false;
+      }
+      assert.equal(alive, false, "grandchild process should be terminated with the process group");
+    } finally {
+      await client.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("classifies usage_limit, auth_required, and model_unavailable errors", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "delegate-mcp-errors-"));
+  try {
+    const cases = [
+      {
+        name: "usage",
+        stderr: "Error 429: Rate limit exceeded. Try again in 10 minutes.",
+        expectedKind: "usage_limit",
+      },
+      {
+        name: "auth",
+        stderr: "Authentication required. Please sign in with claude login.",
+        expectedKind: "auth_required",
+      },
+      {
+        name: "model",
+        stderr: "Error: Model not found: claude-does-not-exist",
+        expectedKind: "model_unavailable",
+      },
+    ];
+
+    for (const c of cases) {
+      const cli = makeFakeCli(
+        tmpDir,
+        `err-${c.name}`,
+        `console.error(${JSON.stringify(c.stderr)}); process.exit(1);`,
+      );
+      const client = startMcpClient({
+        DELEGATE_BACKEND: "claude",
+        DELEGATE_BIN_CLAUDE: cli,
+      });
+      try {
+        const res = await client.request("tools/call", {
+          name: "delegate_task",
+          arguments: { task: "Trigger error", cwd: tmpDir },
+        });
+        assert.equal(res.result.isError, true);
+        assert.match(res.result.content[0].text, new RegExp(`kind=${c.expectedKind}`));
+      } finally {
+        await client.close();
+      }
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -248,7 +435,7 @@ test("implementation role defaults to isolated git worktree, captures diff, leav
       const fs = require("node:fs");
       const path = require("node:path");
       fs.writeFileSync(path.join(process.cwd(), "hello.txt"), "after-in-worktree\\n");
-      console.log(JSON.stringify({ result: "Edited hello.txt in " + process.cwd() }));
+      console.log(JSON.stringify({ type: "result", result: "Edited hello.txt in " + process.cwd() }));
       `,
     );
 
@@ -259,11 +446,7 @@ test("implementation role defaults to isolated git worktree, captures diff, leav
     try {
       const res = await client.request("tools/call", {
         name: "delegate_task",
-        arguments: {
-          task: "Update hello.txt",
-          role: "implementation",
-          cwd: repoDir,
-        },
+        arguments: { task: "Update hello.txt", role: "implementation", cwd: repoDir },
       });
       assert.equal(res.result.isError, undefined);
       const text = res.result.content[0].text;
@@ -283,78 +466,6 @@ test("implementation role defaults to isolated git worktree, captures diff, leav
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
     fs.rmSync(binDir, { recursive: true, force: true });
-  }
-});
-
-test("async mode supports task_status waiting, listing, and task_cancel", async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "delegate-mcp-async-"));
-  try {
-    const delayedClaude = makeFakeCli(
-      tmpDir,
-      "delayed-claude",
-      `
-      setTimeout(() => {
-        console.log(JSON.stringify({ session_id: "sess-async-1", result: "ASYNC_DONE" }));
-      }, 250);
-      `,
-    );
-    const hangingClaude = makeFakeCli(tmpDir, "hanging-claude", "setTimeout(() => {}, 10_000);");
-
-    const client = startMcpClient({
-      DELEGATE_BACKEND: "claude",
-      DELEGATE_BIN_CLAUDE: delayedClaude,
-    });
-    try {
-      const startRes = await client.request("tools/call", {
-        name: "delegate_task",
-        arguments: { task: "Run async review", mode: "async", cwd: tmpDir },
-      });
-      const started = JSON.parse(startRes.result.content[0].text);
-      assert.equal(started.status, "running");
-      assert.match(started.taskId, /^dt-/);
-
-      const finalRes = await client.request("tools/call", {
-        name: "task_status",
-        arguments: { taskId: started.taskId, waitSeconds: 5 },
-      });
-      assert.equal(finalRes.result.isError, undefined);
-      assert.match(finalRes.result.content[0].text, /ASYNC_DONE/);
-      assert.match(finalRes.result.content[0].text, /sessionId=sess-async-1/);
-
-      const listRes = await client.request("tools/call", {
-        name: "task_status",
-        arguments: {},
-      });
-      const listed = JSON.parse(listRes.result.content[0].text);
-      assert.equal(listed.tasks.length, 1);
-      assert.equal(listed.tasks[0].status, "completed");
-    } finally {
-      await client.close();
-    }
-
-    const cancelClient = startMcpClient({
-      DELEGATE_BACKEND: "claude",
-      DELEGATE_BIN_CLAUDE: hangingClaude,
-    });
-    try {
-      const startRes = await cancelClient.request("tools/call", {
-        name: "delegate_task",
-        arguments: { task: "Long job", mode: "async", cwd: tmpDir },
-      });
-      const { taskId } = JSON.parse(startRes.result.content[0].text);
-
-      const cancelRes = await cancelClient.request("tools/call", {
-        name: "task_cancel",
-        arguments: { taskId },
-      });
-      const cancelled = JSON.parse(cancelRes.result.content[0].text);
-      assert.equal(cancelled.cancelled, true);
-      assert.equal(cancelled.status, "cancelled");
-    } finally {
-      await cancelClient.close();
-    }
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
@@ -418,7 +529,7 @@ test("list_claude_sessions and read_claude_session inspect local Claude Code JSO
   }
 });
 
-test("blocks recursive delegation and disallowed backends, and enforces timeouts", async () => {
+test("blocks recursive delegation and disallowed backends, and enforces hard timeouts", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "delegate-mcp-guards-"));
   try {
     const nestedClient = startMcpClient({ DELEGATE_MCP_DEPTH: "1" });
@@ -437,6 +548,7 @@ test("blocks recursive delegation and disallowed backends, and enforces timeouts
     const guardedClient = startMcpClient({
       DELEGATE_ALLOWED_BACKENDS: "claude",
       DELEGATE_BIN_CLAUDE: slowCli,
+      DELEGATE_SYNC_WAIT_SECONDS: "0",
     });
     try {
       const blocked = await guardedClient.request("tools/call", {
@@ -451,7 +563,7 @@ test("blocks recursive delegation and disallowed backends, and enforces timeouts
         arguments: { backend: "claude", task: "Hang", timeoutSeconds: 1, cwd: tmpDir },
       });
       assert.equal(timedOut.result.isError, true);
-      assert.match(timedOut.result.content[0].text, /timed out after 1s/);
+      assert.match(timedOut.result.content[0].text, /kind=timed_out/);
     } finally {
       await guardedClient.close();
     }

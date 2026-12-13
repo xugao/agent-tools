@@ -6,13 +6,15 @@ import os from "node:os";
 import path from "node:path";
 
 const SERVER_NAME = "agent-delegate-mcp";
-const SERVER_VERSION = "0.2.0";
+const SERVER_VERSION = "0.3.0";
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 const DEFAULT_TIMEOUT_SECONDS = 300;
 const MAX_TIMEOUT_SECONDS = 900;
+const DEFAULT_SYNC_WAIT_SECONDS = 45;
 const MAX_OUTPUT_CHARS = 48_000;
 const MAX_DIFF_CHARS = 24_000;
 const MAX_TASKS = 64;
+const MAX_ACTIVITY_ENTRIES = 25;
 
 const RECURSION_GUARD_TEXT =
   "You were invoked as a delegated child agent. Do the work yourself and do not invoke delegate_task, codex, claude, agy, or other sub-harnesses.";
@@ -35,6 +37,14 @@ function allowedBackends() {
 function defaultBackend() {
   const envDefault = (process.env.DELEGATE_BACKEND || "claude").trim().toLowerCase();
   return SUPPORTED_BACKENDS.includes(envDefault) ? envDefault : "claude";
+}
+
+function defaultSyncWaitSeconds() {
+  const raw = process.env.DELEGATE_SYNC_WAIT_SECONDS;
+  if (raw === undefined || !raw.trim()) return DEFAULT_SYNC_WAIT_SECONDS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_SYNC_WAIT_SECONDS;
+  return Math.min(MAX_TIMEOUT_SECONDS, parsed);
 }
 
 function resolveBinary(backend) {
@@ -92,7 +102,6 @@ function resolveClaudeProjectsDir() {
 }
 
 function encodeClaudeProjectDir(cwd) {
-  // Claude Code encodes directory paths by replacing non-alphanumeric separators with '-'.
   return cwd.replaceAll(/[^a-zA-Z0-9-]/g, "-");
 }
 
@@ -102,6 +111,92 @@ function truncateText(text, maxChars, label = "output") {
   const omitted = text.length - maxChars;
   return `${text.slice(0, maxChars)}\n\n[${label} truncated: ${omitted} chars omitted]`;
 }
+
+// --- Secret scrubbing for local run logs ---
+
+const SECRET_PATTERNS = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+  /(Authorization:\s*Bearer\s+)[^\s"'`]+/gi,
+  /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}/g,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+  /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b/g,
+  /\bxai-[A-Za-z0-9_-]{20,}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+  /(\b(?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET_KEY|CLIENT_SECRET|PASSWORD|PRIVATE_KEY)\s*[:=]\s*["']?)[^\s"'`,;]{8,}/gi,
+];
+
+function scrubSecrets(text) {
+  if (typeof text !== "string" || !text) return "";
+  let out = text;
+  for (const pattern of SECRET_PATTERNS) {
+    out = out.replace(pattern, (...matchArgs) => {
+      const prefix = typeof matchArgs[1] === "string" ? matchArgs[1] : "";
+      return `${prefix}[REDACTED]`;
+    });
+  }
+  return out;
+}
+
+// --- Error classification ---
+
+function classifyProviderError({ backend, stdout, stderr, code, timedOut, cancelled, spawnError }) {
+  if (spawnError) {
+    return {
+      kind: "spawn_error",
+      hint: `Could not launch '${resolveBinary(backend)}'. Check that the CLI is installed or set DELEGATE_BIN_${backend.toUpperCase()}.`,
+    };
+  }
+  if (cancelled) {
+    return { kind: "cancelled", hint: "Task was cancelled by caller." };
+  }
+  if (timedOut) {
+    return {
+      kind: "timed_out",
+      hint: "Task hit hard timeout. Split the task into a smaller scope or increase timeoutSeconds.",
+    };
+  }
+
+  const combined = `${stderr}\n${stdout}`;
+  if (
+    /\b(rate[- ]?limit|usage[- ]?limit|quota exceeded|credit limit|too many requests|429|hit your limit|overloaded)\b/i.test(
+      combined,
+    )
+  ) {
+    return {
+      kind: "usage_limit",
+      hint: `Do not retry immediately: ${backend} hit a rate or usage limit. Inform the user.`,
+    };
+  }
+  if (
+    /\b(authentication required|please sign in|not logged in|unauthorized|invalid api key|expired token|401|login required|run .* login)\b/i.test(
+      combined,
+    )
+  ) {
+    return {
+      kind: "auth_required",
+      hint: `${backend} requires authentication. Do not retry—tell the user to sign in (e.g. '${backend} login') or check credentials.`,
+    };
+  }
+  if (
+    /\b(model not found|unknown model|invalid model|unsupported model|does not have access to model|model .* not available)\b/i.test(
+      combined,
+    )
+  ) {
+    return {
+      kind: "model_unavailable",
+      hint: `Requested model is unavailable on ${backend}. Report this to the user rather than silently switching models.`,
+    };
+  }
+
+  return {
+    kind: "execution_error",
+    hint: `${backend} exited with code ${code ?? "null"}.`,
+  };
+}
+
+// --- Git worktree helpers ---
 
 function isGitRepo(cwd) {
   try {
@@ -175,6 +270,8 @@ function removeTempWorktree(repoRoot, worktreeRoot) {
   }
 }
 
+// --- Secret-scrubbed 0o600 Markdown run logs ---
+
 function writeRunLog({
   taskId,
   backend,
@@ -185,8 +282,10 @@ function writeRunLog({
   cwd,
   task,
   status,
+  errorKind,
   durationMs,
   sessionId,
+  activityLog,
   responseText,
   stderr,
   changes,
@@ -194,7 +293,12 @@ function writeRunLog({
   const logDir = resolveLogDir();
   if (!logDir) return null;
   try {
-    fs.mkdirSync(logDir, { recursive: true });
+    fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
+    try {
+      fs.chmodSync(logDir, 0o700);
+    } catch {
+      // Best-effort on non-POSIX filesystems
+    }
     const stamp = new Date().toISOString().replaceAll(/[:.]/g, "-");
     const filename = `${stamp}-${backend}-${role}-${taskId.slice(0, 8)}.md`;
     const filePath = path.join(logDir, filename);
@@ -202,7 +306,7 @@ function writeRunLog({
       `# Delegated ${backend} (${role})`,
       "",
       `- **Task ID:** \`${taskId}\``,
-      `- **Status:** ${status}`,
+      `- **Status:** ${status}${errorKind ? ` (\`${errorKind}\`)` : ""}`,
       `- **Backend:** \`${backend}\``,
       `- **Role:** \`${role}\``,
       `- **Isolation:** \`${isolation}\``,
@@ -214,14 +318,14 @@ function writeRunLog({
       "",
       "## Prompt",
       "",
-      task,
-      "",
-      "## Response",
-      "",
-      responseText || "(empty response)",
+      scrubSecrets(task),
     ];
+    if (Array.isArray(activityLog) && activityLog.length > 0) {
+      lines.push("", "## Activity", "", ...activityLog.map((item) => `- ${scrubSecrets(item)}`));
+    }
+    lines.push("", "## Response", "", scrubSecrets(responseText || "(empty response)"));
     if (changes?.status) {
-      lines.push("", "## Worktree status", "", "```", changes.status, "```");
+      lines.push("", "## Worktree status", "", "```", scrubSecrets(changes.status), "```");
     }
     if (changes?.diff) {
       lines.push(
@@ -229,7 +333,7 @@ function writeRunLog({
         "## Worktree diff",
         "",
         "```diff",
-        truncateText(changes.diff, MAX_DIFF_CHARS, "diff"),
+        scrubSecrets(truncateText(changes.diff, MAX_DIFF_CHARS, "diff")),
         "```",
       );
     }
@@ -239,16 +343,23 @@ function writeRunLog({
         "## Stderr",
         "",
         "```",
-        truncateText(stderr.trim(), 8_000, "stderr"),
+        scrubSecrets(truncateText(stderr.trim(), 8_000, "stderr")),
         "```",
       );
     }
-    fs.writeFileSync(filePath, `${lines.join("\n")}\n`, "utf8");
+    fs.writeFileSync(filePath, `${lines.join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
+    try {
+      fs.chmodSync(filePath, 0o600);
+    } catch {
+      // Best-effort
+    }
     return filePath;
   } catch {
     return null;
   }
 }
+
+// --- Backend invocation & incremental stream-json parser ---
 
 function buildInvocation({ backend, task, role, model, effort, resumeSessionId }) {
   const readOnly = role === "review" || role === "research";
@@ -261,7 +372,8 @@ function buildInvocation({ backend, task, role, model, effort, resumeSessionId }
       "--permission-mode",
       readOnly ? "plan" : "acceptEdits",
       "--output-format",
-      "json",
+      "stream-json",
+      "--verbose",
       "--append-system-prompt",
       RECURSION_GUARD_TEXT,
     ];
@@ -279,7 +391,7 @@ function buildInvocation({ backend, task, role, model, effort, resumeSessionId }
       "--mode",
       readOnly ? "plan" : "accept-edits",
       "--output-format",
-      "json",
+      "stream-json",
     ];
     if (model) args.push("--model", model);
     if (effort) args.push("--effort", effort);
@@ -313,85 +425,210 @@ function buildInvocation({ backend, task, role, model, effort, resumeSessionId }
   throw new Error(`Unsupported backend: ${backend}`);
 }
 
-function parseBackendOutput(backend, stdout) {
-  const trimmed = stdout.trim();
-  if (!trimmed) return { text: "", sessionId: undefined };
-
-  if (backend === "codex") {
-    let lastText = "";
-    let sessionId;
-    for (const line of trimmed.split(/\r?\n/)) {
-      const clean = line.trim();
-      if (!clean.startsWith("{")) continue;
-      try {
-        const evt = JSON.parse(clean);
-        if (typeof evt.thread_id === "string") sessionId = evt.thread_id;
-        if (typeof evt.session_id === "string") sessionId = evt.session_id;
-        if (
-          evt.type === "item.completed" &&
-          evt.item?.type === "agent_message" &&
-          typeof evt.item.text === "string"
-        ) {
-          lastText = evt.item.text;
-        } else if (typeof evt.result === "string") {
-          lastText = evt.result;
-        } else if (typeof evt.text === "string") {
-          lastText = evt.text;
-        }
-      } catch {
-        // Ignore non-JSON log lines
-      }
-    }
-    return { text: lastText || trimmed, sessionId };
+function summarizeToolInput(input) {
+  if (!input || typeof input !== "object") return "";
+  const candidate =
+    input.file_path ??
+    input.path ??
+    input.Path ??
+    input.command ??
+    input.CommandLine ??
+    input.pattern ??
+    input.query;
+  if (typeof candidate === "string" && candidate.trim()) {
+    return truncateText(candidate.trim().replaceAll(/\s+/g, " "), 80, "arg");
   }
-
-  const tryParse = (candidate) => {
-    try {
-      const obj = JSON.parse(candidate);
-      if (obj && typeof obj === "object") {
-        const text =
-          typeof obj.result === "string"
-            ? obj.result
-            : typeof obj.response === "string"
-              ? obj.response
-              : typeof obj.text === "string"
-                ? obj.text
-                : typeof obj.message === "string"
-                  ? obj.message
-                  : undefined;
-        const sessionId =
-          typeof obj.session_id === "string"
-            ? obj.session_id
-            : typeof obj.conversation_id === "string"
-              ? obj.conversation_id
-              : typeof obj.sessionId === "string"
-                ? obj.sessionId
-                : undefined;
-        if (text !== undefined || sessionId !== undefined) {
-          return { text: text ?? trimmed, sessionId };
-        }
-      }
-    } catch {
-      // Fallback below
-    }
-    return null;
-  };
-
-  const whole = tryParse(trimmed);
-  if (whole) return whole;
-
-  const lines = trimmed.split(/\r?\n/).reverse();
-  for (const line of lines) {
-    const parsed = tryParse(line.trim());
-    if (parsed) return parsed;
-  }
-
-  return { text: trimmed, sessionId: undefined };
+  return "";
 }
 
-// --- In-memory async task manager ---
+function createStreamParser(backend, onActivity) {
+  let lineBuf = "";
+  let sessionId;
+  let finalText = "";
+  let streamedAssistantText = "";
+  let lastAssistantText = "";
+  let resultError = false;
+  const activityLog = [];
+  let lastActivity = null;
+
+  const recordActivity = (label) => {
+    const clean = label.trim();
+    if (!clean || clean === lastActivity) return;
+    lastActivity = clean;
+    if (activityLog.length < MAX_ACTIVITY_ENTRIES) {
+      activityLog.push(clean);
+    } else {
+      activityLog.shift();
+      activityLog.push(clean);
+    }
+    onActivity?.(clean);
+  };
+
+  const handleEvent = (evt) => {
+    if (!evt || typeof evt !== "object") return;
+
+    // Session ID extraction across backends
+    const sid =
+      evt.session_id ??
+      evt.conversation_id ??
+      evt.thread_id ??
+      evt.sessionId ??
+      evt.result?.conversation_id ??
+      evt.result?.session_id ??
+      evt.step_update?.conversation_id;
+    if (typeof sid === "string" && sid) sessionId = sid;
+
+    // Antigravity (`agy --output-format stream-json`)
+    if (backend === "agy" && typeof evt.event === "string") {
+      if (evt.event === "init") {
+        recordActivity("Session initialized");
+      } else if (evt.event === "step_update" && evt.step_update) {
+        const su = evt.step_update;
+        if (typeof su.text_delta === "string") {
+          streamedAssistantText += su.text_delta;
+        }
+        if (typeof su.tool_name === "string" && su.tool_name) {
+          recordActivity(`Tool: ${su.tool_name}`);
+        } else if (typeof su.step_type === "string" && su.step_type !== "user_input") {
+          if (su.step_type === "agent_response") {
+            recordActivity("Generating response");
+          } else {
+            recordActivity(`Step: ${su.step_type}`);
+          }
+        }
+      } else if (evt.event === "result" && evt.result) {
+        if (typeof evt.result.response === "string") finalText = evt.result.response;
+        if (evt.result.status && evt.result.status !== "SUCCESS") resultError = true;
+      }
+      return;
+    }
+
+    // Codex (`codex exec --json`)
+    if (backend === "codex") {
+      if (evt.type === "thread.started") {
+        recordActivity("Session started");
+      } else if (evt.type === "item.started" && evt.item) {
+        if (evt.item.type === "command_execution" && typeof evt.item.command === "string") {
+          recordActivity(`Run: ${truncateText(evt.item.command, 80, "cmd")}`);
+        } else if (typeof evt.item.type === "string") {
+          recordActivity(`Running ${evt.item.type}`);
+        }
+      } else if (evt.type === "item.completed" && evt.item) {
+        if (evt.item.type === "agent_message" && typeof evt.item.text === "string") {
+          finalText = evt.item.text;
+        } else if (evt.item.type === "command_execution" && typeof evt.item.command === "string") {
+          recordActivity(`Ran: ${truncateText(evt.item.command, 80, "cmd")}`);
+        }
+      } else if (typeof evt.result === "string") {
+        finalText = evt.result;
+      } else if (typeof evt.text === "string") {
+        finalText = evt.text;
+      }
+      return;
+    }
+
+    // Claude (`claude --output-format stream-json --verbose`) and generic JSON fallbacks
+    if (evt.type === "system" && evt.subtype === "init") {
+      recordActivity("Session initialized");
+      return;
+    }
+    if (evt.type === "assistant" && evt.message && Array.isArray(evt.message.content)) {
+      const textParts = [];
+      for (const block of evt.message.content) {
+        if (!block || typeof block !== "object") continue;
+        if (block.type === "tool_use" && typeof block.name === "string") {
+          const detail = summarizeToolInput(block.input);
+          recordActivity(detail ? `${block.name}: ${detail}` : `Tool: ${block.name}`);
+        } else if (block.type === "text" && typeof block.text === "string") {
+          textParts.push(block.text);
+        } else if (block.type === "thinking") {
+          recordActivity("Thinking");
+        }
+      }
+      if (textParts.length > 0) {
+        lastAssistantText = textParts.join("\n");
+        recordActivity("Generating response");
+      }
+      return;
+    }
+    if (evt.type === "result") {
+      if (typeof evt.result === "string") finalText = evt.result;
+      if (evt.is_error === true) resultError = true;
+      return;
+    }
+    // Single-object JSON fallback (e.g., cursor or mock scripts emitting { result, session_id })
+    if (typeof evt.result === "string") finalText = evt.result;
+    else if (typeof evt.response === "string") finalText = evt.response;
+    else if (typeof evt.text === "string") finalText = evt.text;
+    else if (typeof evt.message === "string") finalText = evt.message;
+  };
+
+  const feedLine = (rawLine) => {
+    const trimmed = rawLine.trim();
+    if (!trimmed.startsWith("{")) return;
+    try {
+      handleEvent(JSON.parse(trimmed));
+    } catch {
+      // Ignore non-JSON log lines
+    }
+  };
+
+  return {
+    push(chunk) {
+      lineBuf += chunk;
+      let nl;
+      while ((nl = lineBuf.indexOf("\n")) !== -1) {
+        const line = lineBuf.slice(0, nl);
+        lineBuf = lineBuf.slice(nl + 1);
+        feedLine(line);
+      }
+    },
+    finish(rawStdout) {
+      if (lineBuf.trim()) {
+        feedLine(lineBuf);
+        lineBuf = "";
+      }
+      const text =
+        finalText ||
+        streamedAssistantText ||
+        lastAssistantText ||
+        (typeof rawStdout === "string" ? rawStdout.trim() : "");
+      return { text, sessionId, resultError, lastActivity, activityLog: [...activityLog] };
+    },
+    getState() {
+      return { sessionId, lastActivity, activityLog: [...activityLog] };
+    },
+  };
+}
+
+// --- Process group management & in-memory task manager ---
 
 const tasks = new Map();
+
+function killProcessGroup(child, signal) {
+  if (!child.pid) return;
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // Fallback to direct kill if group already exited
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Already exited
+  }
+}
+
+function cancelAllRunningTasks() {
+  for (const entry of tasks.values()) {
+    if (entry.status === "running") {
+      entry.cancel();
+    }
+  }
+}
 
 function pruneOldTasks() {
   if (tasks.size <= MAX_TASKS) return;
@@ -399,6 +636,19 @@ function pruneOldTasks() {
     if (tasks.size <= MAX_TASKS) break;
     if (entry.status !== "running") tasks.delete(id);
   }
+}
+
+function emitProgressNotification(progressToken, progress, message) {
+  if (progressToken === undefined || progressToken === null) return;
+  sendMessage({
+    jsonrpc: "2.0",
+    method: "notifications/progress",
+    params: {
+      progressToken,
+      progress,
+      ...(message ? { message } : {}),
+    },
+  });
 }
 
 function launchTask({
@@ -425,11 +675,19 @@ function launchTask({
   let cancelled = false;
   let settled = false;
   let killTimer;
+  const activityListeners = new Set();
+
+  const parser = createStreamParser(backend, (activity) => {
+    for (const listener of activityListeners) {
+      listener(activity);
+    }
+  });
 
   const child = spawn(bin, cliArgs, {
     cwd: runCwd,
     env: childEnv,
     shell: false,
+    detached: process.platform !== "win32",
     stdio: ["pipe", "pipe", "pipe"],
   });
 
@@ -439,6 +697,7 @@ function launchTask({
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
     if (stdout.length < MAX_OUTPUT_CHARS * 4) stdout += chunk;
+    parser.push(chunk);
   });
 
   child.stderr.setEncoding("utf8");
@@ -447,18 +706,11 @@ function launchTask({
   });
 
   const killChild = () => {
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // Process may already have exited
-    }
+    killProcessGroup(child, "SIGTERM");
     killTimer = setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // Ignore
-      }
+      killProcessGroup(child, "SIGKILL");
     }, 3_000);
+    killTimer.unref?.();
   };
 
   const timeoutTimer = setTimeout(() => {
@@ -481,6 +733,11 @@ function launchTask({
     sessionId: undefined,
     logPath: null,
     result: null,
+    getState: () => parser.getState(),
+    onActivity: (fn) => {
+      activityListeners.add(fn);
+      return () => activityListeners.delete(fn);
+    },
     cancel: () => {
       if (settled || entry.status !== "running") return false;
       cancelled = true;
@@ -496,6 +753,7 @@ function launchTask({
       settled = true;
       clearTimeout(timeoutTimer);
       if (killTimer) clearTimeout(killTimer);
+      activityListeners.clear();
 
       let changes = null;
       try {
@@ -512,41 +770,21 @@ function launchTask({
       entry.completedAt = Date.now();
       entry.durationMs = durationMs;
 
-      if (spawnError) {
-        entry.status = "failed";
-        entry.logPath = writeRunLog({
-          taskId,
-          backend,
-          role,
-          isolation,
-          model,
-          effort,
-          cwd: requestedCwd,
-          task,
-          status: "failed",
-          durationMs,
-          responseText: `Spawn error: ${spawnError}`,
-          stderr,
-          changes,
-        });
-        entry.result = {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: `Failed to launch '${bin}' for backend '${backend}': ${spawnError}`,
-            },
-          ],
-        };
-        resolve(entry.result);
-        return;
-      }
-
-      const parsed = parseBackendOutput(backend, stdout);
+      const parsed = parser.finish(stdout);
       entry.sessionId = parsed.sessionId;
 
-      if (cancelled) {
-        entry.status = "cancelled";
+      const failed = Boolean(spawnError) || cancelled || timedOut || code !== 0 || parsed.resultError;
+      if (failed) {
+        const classified = classifyProviderError({
+          backend,
+          stdout: parsed.text || stdout,
+          stderr,
+          code,
+          timedOut,
+          cancelled,
+          spawnError,
+        });
+        entry.status = cancelled ? "cancelled" : timedOut ? "timed_out" : "failed";
         entry.logPath = writeRunLog({
           taskId,
           backend,
@@ -556,89 +794,26 @@ function launchTask({
           effort,
           cwd: requestedCwd,
           task,
-          status: "cancelled",
+          status: entry.status,
+          errorKind: classified.kind,
           durationMs,
           sessionId: parsed.sessionId,
-          responseText: parsed.text,
+          activityLog: parsed.activityLog,
+          responseText: spawnError ? `Spawn error: ${spawnError}` : parsed.text,
           stderr,
           changes,
         });
+        const detailLines = [
+          `[delegate_error kind=${classified.kind} backend=${backend} taskId=${taskId} duration=${durationMs}ms]`,
+          classified.hint,
+          ...(spawnError ? [`Spawn error: ${spawnError}`] : []),
+          ...(parsed.text ? ["", "Output:", truncateText(parsed.text, 8_000, "stdout")] : []),
+          ...(stderr.trim() ? ["", "Stderr:", truncateText(stderr.trim(), 8_000, "stderr")] : []),
+          ...(entry.logPath ? ["", `Run log: ${entry.logPath}`] : []),
+        ];
         entry.result = {
           isError: true,
-          content: [
-            {
-              type: "text",
-              text: `Delegated ${backend} task ${taskId} was cancelled after ${durationMs}ms.`,
-            },
-          ],
-        };
-        resolve(entry.result);
-        return;
-      }
-
-      if (timedOut) {
-        entry.status = "timed_out";
-        entry.logPath = writeRunLog({
-          taskId,
-          backend,
-          role,
-          isolation,
-          model,
-          effort,
-          cwd: requestedCwd,
-          task,
-          status: "timed_out",
-          durationMs,
-          sessionId: parsed.sessionId,
-          responseText: parsed.text,
-          stderr,
-          changes,
-        });
-        entry.result = {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: `Delegated ${backend} task timed out after ${timeoutSeconds}s.\n\nPartial stdout:\n${truncateText(stdout, 4_000, "stdout")}\n\nStderr:\n${truncateText(stderr, 4_000, "stderr")}`,
-            },
-          ],
-        };
-        resolve(entry.result);
-        return;
-      }
-
-      if (code !== 0) {
-        entry.status = "failed";
-        entry.logPath = writeRunLog({
-          taskId,
-          backend,
-          role,
-          isolation,
-          model,
-          effort,
-          cwd: requestedCwd,
-          task,
-          status: "failed",
-          durationMs,
-          sessionId: parsed.sessionId,
-          responseText: parsed.text,
-          stderr,
-          changes,
-        });
-        entry.result = {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: [
-                `Delegated ${backend} task failed (exit code ${code ?? "null"}, ${durationMs}ms).`,
-                parsed.text ? `\nOutput:\n${truncateText(parsed.text, 8_000, "stdout")}` : "",
-                stderr.trim() ? `\nStderr:\n${truncateText(stderr.trim(), 8_000, "stderr")}` : "",
-              ]
-                .filter(Boolean)
-                .join("\n"),
-            },
-          ],
+          content: [{ type: "text", text: detailLines.join("\n") }],
         };
         resolve(entry.result);
         return;
@@ -657,6 +832,7 @@ function launchTask({
         status: "completed",
         durationMs,
         sessionId: parsed.sessionId,
+        activityLog: parsed.activityLog,
         responseText: parsed.text,
         stderr,
         changes,
@@ -715,7 +891,83 @@ function launchTask({
   return entry;
 }
 
-async function handleDelegateTask(args) {
+async function waitForEntryWithProgress(entry, waitSeconds, progressToken) {
+  let progressStep = 0;
+  const unsub =
+    progressToken !== undefined && progressToken !== null
+      ? entry.onActivity((activity) => {
+          progressStep += 1;
+          emitProgressNotification(progressToken, progressStep, `${entry.backend}: ${activity}`);
+        })
+      : null;
+
+  let heartbeat;
+  if (progressToken !== undefined && progressToken !== null) {
+    heartbeat = setInterval(() => {
+      if (entry.status !== "running") return;
+      progressStep += 1;
+      const state = entry.getState();
+      const elapsedSec = Math.round((Date.now() - entry.startedAt) / 1000);
+      emitProgressNotification(
+        progressToken,
+        progressStep,
+        `${entry.backend} running (${elapsedSec}s)${state.lastActivity ? ` — ${state.lastActivity}` : ""}`,
+      );
+    }, 10_000);
+    heartbeat.unref?.();
+  }
+
+  let waitTimer;
+  try {
+    if (waitSeconds > 0) {
+      await Promise.race([
+        entry.done,
+        new Promise((r) => {
+          waitTimer = setTimeout(r, waitSeconds * 1000);
+        }),
+      ]);
+    } else {
+      await entry.done;
+    }
+  } finally {
+    if (waitTimer) clearTimeout(waitTimer);
+    if (heartbeat) clearInterval(heartbeat);
+    unsub?.();
+  }
+}
+
+function runningTaskPayload(entry) {
+  const state = entry.getState();
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify(
+          {
+            taskId: entry.taskId,
+            status: "running",
+            backend: entry.backend,
+            role: entry.role,
+            isolation: entry.isolation,
+            ...(entry.model ? { model: entry.model } : {}),
+            ...(entry.effort ? { effort: entry.effort } : {}),
+            elapsedMs: Date.now() - entry.startedAt,
+            ...(state.sessionId ? { sessionId: state.sessionId } : {}),
+            ...(state.lastActivity ? { lastActivity: state.lastActivity } : {}),
+            ...(state.activityLog.length > 0
+              ? { recentActivity: state.activityLog.slice(-5) }
+              : {}),
+            next: `Still running (not cancelled). Call task_status({ taskId: "${entry.taskId}", waitSeconds: ${DEFAULT_SYNC_WAIT_SECONDS} }) to continue waiting, or task_cancel to stop it.`,
+          },
+          null,
+          2,
+        ),
+      },
+    ],
+  };
+}
+
+async function handleDelegateTask(args, meta) {
   const depth = Number.parseInt(process.env.DELEGATE_MCP_DEPTH || "0", 10) || 0;
   const maxDepth = Number.parseInt(process.env.DELEGATE_MAX_DEPTH || "1", 10) || 1;
   if (depth >= maxDepth) {
@@ -832,7 +1084,6 @@ async function handleDelegateTask(args) {
 
   const childEnv = { ...process.env, DELEGATE_MCP_DEPTH: String(depth + 1) };
   delete childEnv.CLAUDECODE;
-  // Clear inherited nested Antigravity session/profile vars so child `agy -p` runs cleanly.
   for (const key of [
     "ANTIGRAVITY_AGENT",
     "ANTIGRAVITY_APP_DATA_DIR",
@@ -876,45 +1127,36 @@ async function handleDelegateTask(args) {
   });
 
   if (mode === "async") {
-    return {
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify(
-            {
-              taskId,
-              status: "running",
-              backend,
-              role,
-              isolation,
-              ...(model ? { model } : {}),
-              ...(effort ? { effort } : {}),
-              next: "Call task_status with this taskId to check progress or read the final result, or task_cancel to stop it.",
-            },
-            null,
-            2,
-          ),
-        },
-      ],
-    };
+    return runningTaskPayload(entry);
   }
 
-  return entry.done;
+  // Soft-wait up to syncWaitSeconds (default 45s) so long runs never trip a client's 60s MCP timeout.
+  const syncWait = defaultSyncWaitSeconds();
+  const effectiveWait = syncWait === 0 ? 0 : Math.min(syncWait, timeoutSeconds);
+  await waitForEntryWithProgress(entry, effectiveWait, meta?.progressToken);
+
+  if (entry.status === "running") {
+    return runningTaskPayload(entry);
+  }
+  return entry.result;
 }
 
-async function handleTaskStatus(args) {
+async function handleTaskStatus(args, meta) {
   const taskId = typeof args?.taskId === "string" ? args.taskId.trim() : "";
   if (!taskId) {
-    // When taskId is omitted, return a summary list of tracked tasks.
-    const summary = [...tasks.values()].map((t) => ({
-      taskId: t.taskId,
-      status: t.status,
-      backend: t.backend,
-      role: t.role,
-      elapsedMs: (t.completedAt ?? Date.now()) - t.startedAt,
-      ...(t.sessionId ? { sessionId: t.sessionId } : {}),
-      ...(t.logPath ? { logPath: t.logPath } : {}),
-    }));
+    const summary = [...tasks.values()].map((t) => {
+      const state = t.getState();
+      return {
+        taskId: t.taskId,
+        status: t.status,
+        backend: t.backend,
+        role: t.role,
+        elapsedMs: (t.completedAt ?? Date.now()) - t.startedAt,
+        ...(t.sessionId ?? state.sessionId ? { sessionId: t.sessionId ?? state.sessionId } : {}),
+        ...(t.status === "running" && state.lastActivity ? { lastActivity: state.lastActivity } : {}),
+        ...(t.logPath ? { logPath: t.logPath } : {}),
+      };
+    });
     return {
       content: [{ type: "text", text: JSON.stringify({ tasks: summary }, null, 2) }],
     };
@@ -934,39 +1176,12 @@ async function handleTaskStatus(args) {
         ? Math.max(0, Math.min(60, args.waitSeconds))
         : 0;
     if (waitSeconds > 0) {
-      let waitTimer;
-      try {
-        await Promise.race([
-          entry.done,
-          new Promise((r) => {
-            waitTimer = setTimeout(r, waitSeconds * 1000);
-          }),
-        ]);
-      } finally {
-        clearTimeout(waitTimer);
-      }
+      await waitForEntryWithProgress(entry, waitSeconds, meta?.progressToken);
     }
   }
 
   if (entry.status === "running") {
-    return {
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify(
-            {
-              taskId: entry.taskId,
-              status: "running",
-              backend: entry.backend,
-              role: entry.role,
-              elapsedMs: Date.now() - entry.startedAt,
-            },
-            null,
-            2,
-          ),
-        },
-      ],
-    };
+    return runningTaskPayload(entry);
   }
 
   return entry.result;
@@ -1051,7 +1266,9 @@ function parseClaudeJsonlMessages(filePath) {
       continue;
     }
     if (!sessionCwd && typeof record.cwd === "string") sessionCwd = record.cwd;
-    const role = record.message?.role ?? (record.type === "user" || record.type === "assistant" ? record.type : null);
+    const role =
+      record.message?.role ??
+      (record.type === "user" || record.type === "assistant" ? record.type : null);
     if (role !== "user" && role !== "assistant") continue;
     const text = extractClaudeMessageText(record.message?.content ?? record.content);
     if (!text) continue;
@@ -1080,7 +1297,7 @@ function findClaudeSessionDirs({ cwd, allProjects }) {
   try {
     candidates.add(encodeClaudeProjectDir(fs.realpathSync(targetCwd)));
   } catch {
-    // Ignore if targetCwd cannot be realpath'd
+    // Ignore
   }
 
   const found = [];
@@ -1163,7 +1380,6 @@ function handleReadClaudeSession(args) {
       ? Math.max(1, Math.min(100, Math.trunc(args.maxMessages)))
       : 20;
 
-  // Search scoped project dir first, then fall back to all projects.
   const searchDirs = [
     ...findClaudeSessionDirs({ cwd, allProjects: false }),
     ...findClaudeSessionDirs({ cwd, allProjects: true }),
@@ -1208,7 +1424,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "delegate_task",
     description:
-      "Delegate a self-contained task (review, research, or isolated implementation) to another coding-agent CLI (Claude Code, Codex, Antigravity agy, or Cursor/Grok agent). The child receives NO parent conversation history—include exact file paths, goal, and constraints in `task`. Never include secrets in `task`. Defaults to read-only review mode; implementation defaults to an isolated temporary git worktree. Supports `mode: 'async'` for parallel background runs (follow with `task_status` / `task_cancel`) and `resumeSessionId` to continue a previous session.",
+      "Delegate a self-contained task (review, research, or isolated implementation) to another coding-agent CLI (Claude Code, Codex, Antigravity agy, or Cursor/Grok agent). The child receives NO parent conversation history—include exact file paths, goal, and constraints in `task`. Never include secrets in `task`. Defaults to read-only review mode; implementation defaults to an isolated temporary git worktree. In `sync` mode, waits up to 45s (returning `{ taskId, status: 'running', lastActivity }` without cancelling if still running—follow with `task_status({ taskId, waitSeconds: 45 })`). Supports `mode: 'async'` for parallel runs and `resumeSessionId` to continue an idle session.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -1233,7 +1449,7 @@ const TOOL_DEFINITIONS = [
           type: "string",
           enum: ["sync", "async"],
           description:
-            "'sync' (default) waits for completion and returns the response. 'async' returns a taskId immediately for parallel runs.",
+            "'sync' (default) waits up to 45s and hands back a running taskId if longer. 'async' returns a taskId immediately for parallel runs.",
         },
         isolation: {
           type: "string",
@@ -1276,27 +1492,27 @@ const TOOL_DEFINITIONS = [
   {
     name: "task_status",
     description:
-      "Check status or fetch the final result of an async `delegate_task` run by `taskId` (or omit `taskId` to list all tasks started by this server). Optional `waitSeconds` (0-60) waits up to N seconds for completion.",
+      "Check status, live activity, or fetch the final result of a running/finished `delegate_task` run by `taskId` (or omit `taskId` to list all tasks). Pass `waitSeconds` (e.g. 45) to wait for completion without hitting client timeouts.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
         taskId: {
           type: "string",
-          description: "Task ID returned by an async delegate_task call. Omit to list all tasks.",
+          description: "Task ID returned by delegate_task. Omit to list all tasks.",
         },
         waitSeconds: {
           type: "number",
           minimum: 0,
           maximum: 60,
-          description: "Optional seconds to wait for a running task to finish before returning.",
+          description: "Optional seconds to wait for a running task to finish before returning (recommended: 45).",
         },
       },
     },
   },
   {
     name: "task_cancel",
-    description: "Stop a running async `delegate_task` run by `taskId`.",
+    description: "Stop a running `delegate_task` run (and its entire child process group) by `taskId`.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -1407,9 +1623,10 @@ async function handleRpcMessage(msg) {
     if (method === "tools/call") {
       const name = params?.name;
       const args = params?.arguments ?? {};
+      const meta = params?._meta;
       let result;
-      if (name === "delegate_task") result = await handleDelegateTask(args);
-      else if (name === "task_status") result = await handleTaskStatus(args);
+      if (name === "delegate_task") result = await handleDelegateTask(args, meta);
+      else if (name === "task_status") result = await handleTaskStatus(args, meta);
       else if (name === "task_cancel") result = await handleTaskCancel(args);
       else if (name === "list_claude_sessions") result = handleListClaudeSessions(args);
       else if (name === "read_claude_session") result = handleReadClaudeSession(args);
@@ -1502,4 +1719,12 @@ process.stdin.on("end", () => {
     buffer = Buffer.concat([buffer, Buffer.from("\n")]);
     drainBuffer();
   }
+  cancelAllRunningTasks();
 });
+
+for (const sig of ["SIGINT", "SIGTERM"]) {
+  process.on(sig, () => {
+    cancelAllRunningTasks();
+    process.exit(0);
+  });
+}
