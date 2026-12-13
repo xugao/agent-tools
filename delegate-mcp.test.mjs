@@ -571,3 +571,123 @@ test("blocks recursive delegation and disallowed backends, and enforces hard tim
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("enforces per-backend HIPAA/PII/PHI prompt scanning, path allowlists, and marker files without spawning blocked backends", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "delegate-mcp-hipaa-"));
+  const allowedDir = path.join(tmpDir, "non-phi-repo");
+  const restrictedDir = path.join(tmpDir, "phi-repo");
+  const restrictedSubdir = path.join(restrictedDir, "src");
+  const outsideDir = path.join(tmpDir, "other-repo");
+  const spawnMarker = path.join(tmpDir, "spawned.flag");
+  fs.mkdirSync(allowedDir, { recursive: true });
+  fs.mkdirSync(restrictedSubdir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.writeFileSync(path.join(restrictedDir, ".phi-restricted"), "");
+
+  try {
+    const spyClaude = makeFakeCli(
+      tmpDir,
+      "spy-claude",
+      `
+      const fs = require("node:fs");
+      fs.writeFileSync(${JSON.stringify(spawnMarker)}, "SPAWNED");
+      console.log(JSON.stringify({ type: "result", result: "ARGS:" + JSON.stringify(process.argv.slice(2)) }));
+      `,
+    );
+    const spyCodex = makeFakeCli(
+      tmpDir,
+      "spy-codex",
+      `console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "CODEX_HIPAA_OK" } }));`,
+    );
+
+    // 1. Prompt PII/PHI scanner + custom pattern + containsPiiOrPhi flag (never spawns claude, never echoes PII)
+    const client = startMcpClient({
+      DELEGATE_HIPAA_BACKENDS: "codex",
+      DELEGATE_BIN_CLAUDE: spyClaude,
+      DELEGATE_BIN_CODEX: spyCodex,
+      DELEGATE_PHI_CUSTOM_PATTERNS: "PAT-[0-9]{6}",
+    });
+    try {
+      const blockedPrompts = [
+        { task: "Check patient SSN 123-45-6789 in parser", expectReason: "ssn", secret: "123-45-6789" },
+        { task: "Email alice@hospital.org failed", expectReason: "email", secret: "alice@hospital.org" },
+        { task: "Lookup MRN: 99887766", expectReason: "medical_or_patient_id", secret: "99887766" },
+        { task: "Patient DOB: 1985-04-12 mismatch", expectReason: "date_of_birth", secret: "1985-04-12" },
+        { task: "Record PAT-482910 crashed", expectReason: "custom_pattern_1", secret: "PAT-482910" },
+        { task: "Clean text but flagged", containsPiiOrPhi: true, expectReason: "declared_pii_or_phi", secret: null },
+      ];
+
+      for (const p of blockedPrompts) {
+        const res = await client.request("tools/call", {
+          name: "delegate_task",
+          arguments: {
+            backend: "claude",
+            task: p.task,
+            ...(p.containsPiiOrPhi ? { containsPiiOrPhi: true } : {}),
+            cwd: allowedDir,
+          },
+        });
+        assert.equal(res.result.isError, true);
+        const text = res.result.content[0].text;
+        assert.match(text, /kind=compliance_blocked/);
+        assert.ok(text.includes(p.expectReason), `expected ${p.expectReason} in ${text}`);
+        if (p.secret) assert.ok(!text.includes(p.secret), "must not echo PII/PHI in error");
+      }
+
+      // Marker file in ancestor directory blocks non-HIPAA claude even with clean prompt.
+      const markerBlocked = await client.request("tools/call", {
+        name: "delegate_task",
+        arguments: { backend: "claude", task: "Review sorting helper", cwd: restrictedSubdir },
+      });
+      assert.equal(markerBlocked.result.isError, true);
+      assert.match(markerBlocked.result.content[0].text, /marker_file:\.phi-restricted/);
+
+      // Claude must never have been spawned by any blocked call above.
+      assert.equal(fs.existsSync(spawnMarker), false);
+
+      // HIPAA-covered backend (codex) is allowed even with PHI / in .phi-restricted dir.
+      const codexOk = await client.request("tools/call", {
+        name: "delegate_task",
+        arguments: { backend: "codex", task: "Inspect MRN: 99887766", cwd: restrictedSubdir },
+      });
+      assert.equal(codexOk.result.isError, undefined);
+      assert.match(codexOk.result.content[0].text, /CODEX_HIPAA_OK/);
+
+      // Clean prompt with placeholder example.com email in allowedDir runs claude with COMPLIANCE BOUNDARY prompt.
+      const cleanRes = await client.request("tools/call", {
+        name: "delegate_task",
+        arguments: {
+          backend: "claude",
+          task: "Review email validator test using user@example.com",
+          cwd: allowedDir,
+        },
+      });
+      assert.equal(cleanRes.result.isError, undefined);
+      assert.match(cleanRes.result.content[0].text, /COMPLIANCE BOUNDARY/);
+      assert.equal(fs.existsSync(spawnMarker), true);
+    } finally {
+      await client.close();
+    }
+
+    // 2. Strict directory allowlist (DELEGATE_ALLOWED_PATHS_CLAUDE)
+    fs.rmSync(spawnMarker, { force: true });
+    const allowlistClient = startMcpClient({
+      DELEGATE_HIPAA_BACKENDS: "codex",
+      DELEGATE_ALLOWED_PATHS_CLAUDE: allowedDir,
+      DELEGATE_BIN_CLAUDE: spyClaude,
+    });
+    try {
+      const deniedOutside = await allowlistClient.request("tools/call", {
+        name: "delegate_task",
+        arguments: { backend: "claude", task: "Review utils.ts", cwd: outsideDir },
+      });
+      assert.equal(deniedOutside.result.isError, true);
+      assert.match(deniedOutside.result.content[0].text, /path_not_in_allowlist/);
+      assert.equal(fs.existsSync(spawnMarker), false);
+    } finally {
+      await allowlistClient.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

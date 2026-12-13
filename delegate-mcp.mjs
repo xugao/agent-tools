@@ -18,6 +18,8 @@ const MAX_ACTIVITY_ENTRIES = 25;
 
 const RECURSION_GUARD_TEXT =
   "You were invoked as a delegated child agent. Do the work yourself and do not invoke delegate_task, codex, claude, agy, or other sub-harnesses.";
+const NO_PHI_GUARD_TEXT =
+  "COMPLIANCE BOUNDARY: This harness is NOT HIPAA/PHI-approved. Never read or output patient data, PII/PHI fixtures, production dumps, CSV exports, logs, or .env files. Stop immediately if you encounter any.";
 
 const SUPPORTED_BACKENDS = ["claude", "codex", "agy", "cursor"];
 const SUPPORTED_ROLES = ["review", "research", "implementation", "general"];
@@ -137,6 +139,212 @@ function scrubSecrets(text) {
     });
   }
   return out;
+}
+
+// --- Per-backend HIPAA / PII / PHI compliance guardrails ---
+
+const PHI_MARKER_FILES = [".phi-restricted", ".no-non-hipaa"];
+
+function parseCsvSet(raw) {
+  if (!raw || !raw.trim()) return null;
+  const values = raw
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  return values.length > 0 ? new Set(values) : null;
+}
+
+function parsePathList(raw) {
+  if (!raw || !raw.trim()) return [];
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((p) => {
+      const resolved = path.resolve(p);
+      try {
+        return fs.realpathSync(resolved);
+      } catch {
+        return resolved;
+      }
+    });
+}
+
+function isSubpathOrEqual(child, parent) {
+  const rel = path.relative(parent, child);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function isNoPhiBackend(backend) {
+  const explicitNoPhi = parseCsvSet(process.env.DELEGATE_NO_PHI_BACKENDS);
+  if (explicitNoPhi) return explicitNoPhi.has(backend);
+  const hipaaBackends = parseCsvSet(process.env.DELEGATE_HIPAA_BACKENDS);
+  if (hipaaBackends) return !hipaaBackends.has(backend);
+  return false;
+}
+
+function findAncestorMarker(dir, markers) {
+  let current = dir;
+  while (true) {
+    for (const marker of markers) {
+      if (fs.existsSync(path.join(current, marker))) {
+        return marker;
+      }
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+function checkPathCompliance(backend, cwd) {
+  let realCwd = path.resolve(cwd);
+  try {
+    realCwd = fs.realpathSync(realCwd);
+  } catch {
+    // Keep resolved path
+  }
+
+  const key = backend.toUpperCase();
+  const allowedRoots = parsePathList(process.env[`DELEGATE_ALLOWED_PATHS_${key}`]);
+  if (allowedRoots.length > 0 && !allowedRoots.some((root) => isSubpathOrEqual(realCwd, root))) {
+    return [`path_not_in_allowlist(DELEGATE_ALLOWED_PATHS_${key})`];
+  }
+
+  const blockedRoots = [
+    ...parsePathList(process.env.DELEGATE_BLOCKED_PATHS),
+    ...parsePathList(process.env[`DELEGATE_BLOCKED_PATHS_${key}`]),
+  ];
+  if (blockedRoots.some((root) => isSubpathOrEqual(realCwd, root))) {
+    return ["path_blocked_by_policy"];
+  }
+
+  if (isNoPhiBackend(backend)) {
+    const marker = findAncestorMarker(realCwd, PHI_MARKER_FILES);
+    if (marker) {
+      return [`marker_file:${marker}`];
+    }
+  }
+  return [];
+}
+
+function isLuhnValid(digits) {
+  if (digits.length < 13 || digits.length > 19) return false;
+  let sum = 0;
+  let alt = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let n = digits.charCodeAt(i) - 48;
+    if (n < 0 || n > 9) return false;
+    if (alt) {
+      n *= 2;
+      if (n > 9) n -= 9;
+    }
+    sum += n;
+    alt = !alt;
+  }
+  return sum % 10 === 0;
+}
+
+const PLACEHOLDER_EMAIL_DOMAINS = new Set([
+  "example.com",
+  "example.org",
+  "example.net",
+  "test.com",
+  "test.local",
+  "localhost",
+]);
+
+function scanTextForPiiOrPhi(text) {
+  const reasons = new Set();
+  if (typeof text !== "string" || !text) return [];
+
+  if (/\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b/.test(text)) {
+    reasons.add("ssn");
+  }
+
+  for (const match of text.matchAll(/\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g)) {
+    const domain = match[1].toLowerCase();
+    if (!PLACEHOLDER_EMAIL_DOMAINS.has(domain)) {
+      reasons.add("email");
+      break;
+    }
+  }
+
+  if (
+    /(?:\+1[-.\s]?)?\([2-9]\d{2}\)[-.\s]?\d{3}[-.\s]?\d{4}\b|\+1[-.\s][2-9]\d{2}[-.\s]\d{3}[-.\s]\d{4}\b/.test(
+      text,
+    )
+  ) {
+    reasons.add("phone_number");
+  }
+
+  if (
+    /\b(?:MRN|medical[ _-]?record(?:[ _-]?(?:number|no|id|#))?|patient[ _-]?id|member[ _-]?id|health[ _-]?plan[ _-]?id)\s*[:=#]\s*[A-Za-z0-9-]{4,}\b/i.test(
+      text,
+    )
+  ) {
+    reasons.add("medical_or_patient_id");
+  }
+
+  if (/\b(?:DOB|date[ _-]?of[ _-]?birth|birth[ _-]?date)\s*[:=]\s*\d{1,4}[/-]\d{1,2}[/-]\d{1,4}\b/i.test(text)) {
+    reasons.add("date_of_birth");
+  }
+
+  for (const match of text.matchAll(/\b(?:\d[ -]?){13,19}\b/g)) {
+    const digits = match[0].replaceAll(/[ -]/g, "");
+    if (isLuhnValid(digits)) {
+      reasons.add("payment_card");
+      break;
+    }
+  }
+
+  const customRaw = process.env.DELEGATE_PHI_CUSTOM_PATTERNS;
+  if (customRaw && customRaw.trim()) {
+    const parts = customRaw
+      .split(";;")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (let i = 0; i < parts.length; i++) {
+      try {
+        if (new RegExp(parts[i], "i").test(text)) {
+          reasons.add(`custom_pattern_${i + 1}`);
+        }
+      } catch {
+        // Ignore malformed custom regex
+      }
+    }
+  }
+
+  return [...reasons];
+}
+
+function enforceCompliance({ backend, cwd, task, containsPiiOrPhi }) {
+  const reasons = [...checkPathCompliance(backend, cwd)];
+  const noPhi = isNoPhiBackend(backend);
+
+  if (noPhi) {
+    if (containsPiiOrPhi === true) {
+      reasons.push("declared_pii_or_phi");
+    }
+    reasons.push(...scanTextForPiiOrPhi(task));
+  }
+
+  if (reasons.length === 0) return null;
+
+  const hipaaBackends = parseCsvSet(process.env.DELEGATE_HIPAA_BACKENDS);
+  const hint = hipaaBackends
+    ? `Backend '${backend}' is not approved for PII/PHI or this directory (HIPAA-approved backends: ${[...hipaaBackends].join(", ")}). Handle this directly in a HIPAA-approved harness or strip all PII/PHI and run only in an approved directory.`
+    : `Backend '${backend}' is blocked from receiving PII/PHI or running in this directory. Handle this directly in a HIPAA-approved harness or strip all PII/PHI first.`;
+
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: `[delegate_error kind=compliance_blocked backend=${backend} reasons=${reasons.join(",")}]\n${hint}`,
+      },
+    ],
+  };
 }
 
 // --- Error classification ---
@@ -361,9 +569,10 @@ function writeRunLog({
 
 // --- Backend invocation & incremental stream-json parser ---
 
-function buildInvocation({ backend, task, role, model, effort, resumeSessionId }) {
+function buildInvocation({ backend, task, role, model, effort, resumeSessionId, noPhi }) {
   const readOnly = role === "review" || role === "research";
   const bin = resolveBinary(backend);
+  const guardText = noPhi ? `${RECURSION_GUARD_TEXT} ${NO_PHI_GUARD_TEXT}` : RECURSION_GUARD_TEXT;
 
   if (backend === "claude") {
     const args = [
@@ -375,7 +584,7 @@ function buildInvocation({ backend, task, role, model, effort, resumeSessionId }
       "stream-json",
       "--verbose",
       "--append-system-prompt",
-      RECURSION_GUARD_TEXT,
+      guardText,
     ];
     if (model) args.push("--model", model);
     if (effort) args.push("--effort", effort);
@@ -384,7 +593,7 @@ function buildInvocation({ backend, task, role, model, effort, resumeSessionId }
   }
 
   if (backend === "agy") {
-    const promptWithGuard = `${RECURSION_GUARD_TEXT}\n\n${task}`;
+    const promptWithGuard = `${guardText}\n\n${task}`;
     const args = [
       "-p",
       promptWithGuard,
@@ -400,7 +609,7 @@ function buildInvocation({ backend, task, role, model, effort, resumeSessionId }
   }
 
   if (backend === "codex") {
-    const promptWithGuard = `${RECURSION_GUARD_TEXT}\n\n${task}`;
+    const promptWithGuard = `${guardText}\n\n${task}`;
     const args = [
       "exec",
       "--sandbox",
@@ -414,7 +623,7 @@ function buildInvocation({ backend, task, role, model, effort, resumeSessionId }
   }
 
   if (backend === "cursor") {
-    const promptWithGuard = `${RECURSION_GUARD_TEXT}\n\n${task}`;
+    const promptWithGuard = `${guardText}\n\n${task}`;
     const args = ["-p", promptWithGuard, "--output-format", "json"];
     if (readOnly) args.push("--mode", "ask");
     if (model) args.push("--model", model);
@@ -1030,6 +1239,16 @@ async function handleDelegateTask(args, meta) {
     };
   }
 
+  const complianceFailure = enforceCompliance({
+    backend,
+    cwd: requestedCwd,
+    task,
+    containsPiiOrPhi: args?.containsPiiOrPhi === true,
+  });
+  if (complianceFailure) {
+    return complianceFailure;
+  }
+
   const inGitRepo = isGitRepo(requestedCwd);
   const isolation =
     args?.isolation === "shared" || args?.isolation === "worktree"
@@ -1105,6 +1324,7 @@ async function handleDelegateTask(args, meta) {
     model,
     effort,
     resumeSessionId,
+    noPhi: isNoPhiBackend(backend),
   });
 
   const taskId = `dt-${randomUUID().slice(0, 12)}`;
@@ -1479,6 +1699,11 @@ const TOOL_DEFINITIONS = [
           type: "boolean",
           description:
             "When isolation='worktree', keep the temp worktree on disk instead of removing it after returning the diff.",
+        },
+        containsPiiOrPhi: {
+          type: "boolean",
+          description:
+            "Set true if the task or files involve PII/PHI; non-HIPAA backends will refuse the request.",
         },
         timeoutSeconds: {
           type: "number",
